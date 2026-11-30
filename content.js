@@ -180,15 +180,17 @@ async function setOmniStatus(label) {
 
 // ---- list view ----------------------------------------------------------
 
+// Returns whether there was a list view to refresh.
 function refreshList() {
   const button = pickOnScreen(
     deepAll(document, 'lightning-button-icon.forceRefreshButton')
       .map(host => (host.shadowRoot || host).querySelector('button'))
       .filter(Boolean),
   );
-  if (!button) return toast('No list view on screen.');
+  if (!button) { toast('No list view on screen.'); return false; }
   button.click();
   toast('Refreshing list…');
+  return true;
 }
 
 function searchList() {
@@ -920,18 +922,83 @@ function openDevices() {
 
 // ---- commands -----------------------------------------------------------
 
-// Satellite lets an extension register at most 12 commands, listed in this order; these are 12. Only the
-// statuses with a shortcut get one; the others are set from the Omni-Channel menu, a schedule, OrgCS
-// Remote or remote.js.
+// What each status command does, for the person and for agents: the result, or an error that says why not.
+async function omniCommand(label) {
+  const result = await setOmniStatus(label);
+  toast(result.message);
+  if (!result.ok) throw new Error(result.message);
+  return { status: label, previous: result.was || null, message: result.message };
+}
+
+function remoteStatus() {
+  return {
+    state: remote.state,
+    channel: remote.state === 'off' ? null : remote.channel,
+    linkedDevices: remote.trusted.size,
+    detail: remote.detail || null,
+  };
+}
+
+// On Satellite 3.2 and later these are commands (satellite.commands): in the command palette and the
+// Extensions menu with their shortcuts, and agents and other extensions can run them; status commands take
+// arguments. Earlier builds get them as shortcuts, at most 12, so only the statuses with a shortcut are
+// there. The ids are the same either way, so a shortcut picked in Settings > Shortcuts carries over.
+const STATUS_NAMES = OMNI_STATUSES.map(s => s.label);
 const COMMANDS = [
-  { id: 'link-device', title: 'Link a device', run: startLinking },
-  { id: 'schedule', title: 'Schedule statuses', run: editSchedule },
-  { id: 'remote-info', title: 'Show remote connection', run: showRemote },
-  { id: 'close-tab', title: 'Close case tab', shortcut: 'Ctrl+Alt+W', run: closeTab },
-  { id: 'refresh-list', title: 'Refresh list view', shortcut: 'Ctrl+Alt+R', run: refreshList },
-  { id: 'search-list', title: 'Search this list', shortcut: 'Ctrl+Alt+F', run: searchList },
+  { id: 'link-device', title: 'Link a device', agents: false, run: startLinking,
+    description: 'Shows a one-time code to link a phone or another computer, so it can change your Omni-Channel status through the relay.' },
+  { id: 'schedule', title: 'Schedule statuses', agents: false, run: editSchedule,
+    description: 'Opens the editor for Omni-Channel statuses set automatically at times of the week.' },
+  { id: 'remote-info', title: 'Show remote connection', run: () => { showRemote(); return remoteStatus(); },
+    description: 'Shows (and returns) whether remote status changes are on, connected and how many devices are linked.' },
+  { id: 'close-tab', title: 'Close case tab', shortcut: 'Ctrl+Alt+W', agents: false, run: closeTab,
+    description: 'Closes the OrgCS console tab in front. A tab with unsaved changes asks first.' },
+  { id: 'refresh-list', title: 'Refresh list view', shortcut: 'Ctrl+Alt+R',
+    run: () => {
+      if (!refreshList()) throw new Error('No list view is on screen in OrgCS.');
+      return 'Refreshing the list view on screen.';
+    },
+    description: 'Refreshes the list view on screen (My Open Cases and the like).' },
+  { id: 'search-list', title: 'Search this list', shortcut: 'Ctrl+Alt+F', agents: false, run: searchList,
+    description: 'Puts the cursor in the search box of the list view on screen.' },
   ...OMNI_STATUSES.filter(s => s.shortcut).map(({ id, label, shortcut }) =>
-    ({ id, title: `Omni-Channel: ${label}`, shortcut, run: async () => toast((await setOmniStatus(label)).message) })),
+    ({ id, title: `Omni-Channel: ${label}`, shortcut, run: () => omniCommand(label),
+       description: `Sets your Omni-Channel status to ${label}. Returns the status before.` })),
+];
+
+// Commands only (Satellite 3.2+): no 12-shortcut limit, and they take arguments.
+const EXTRA_COMMANDS = [
+  { id: 'omni-set', title: 'Omni-Channel: Set status',
+    description: 'Sets your Omni-Channel status to one of the statuses in your OrgCS menu, like the Omni-Channel utility does. Returns the status before. From the palette without a status, it reports the current one.',
+    arguments: [{ name: 'status', type: 'string', choices: STATUS_NAMES, description: 'The status to set.' }],
+    run: async ({ status }) => {
+      if (!status) {
+        const now = currentOmniStatus();
+        const text = now ? `Omni-Channel is ${now}.` : 'Omni-Channel’s status isn’t known on this page.';
+        toast(text);
+        return { status: now || null, message: text };
+      }
+      return omniCommand(status);
+    } },
+  { id: 'omni-status', title: 'Omni-Channel: Current status',
+    description: 'Returns your current Omni-Channel status as this page shows it, and the statuses you can set. Read-only.',
+    run: () => {
+      const widget = omniWidget();
+      const status = widget ? currentOmniStatus(widget) : '';
+      return { loaded: !!widget, status: status || null, statuses: STATUS_NAMES };
+    } },
+  { id: 'schedule-list', title: 'Show status schedule',
+    description: 'Returns the Omni-Channel status schedule: each rule’s days, start and end time, status and what follows, whether it is on, and the next change. Read-only.',
+    run: async () => {
+      const rules = await loadSchedule();
+      return {
+        next: nextScheduled(rules) || null,
+        rules: rules.map(r => ({ status: r.status, days: r.days.map(d => DAY_NAMES[d - 1]), start: r.start, end: r.end || null,
+          afterwards: r.end ? (r.then === PREVIOUS ? 'previous status' : r.then === KEEP ? 'keep' : r.then) : null, on: !!r.on })),
+      };
+    } },
+  { id: 'devices', title: 'Linked devices', agents: false, run: openDevices,
+    description: 'Opens the list of linked devices, with when each was last seen and recent attempts from unlinked ones.' },
 ];
 
 // One command at a time, from the keyboard or remote: a status change takes a moment to open the menu.
@@ -947,6 +1014,26 @@ function runCommand(command) {
   exclusive(command.run).catch(() => toast(`${command.title} didn’t work. See Settings > Extensions > Logs.`));
 }
 
+// Registers COMMANDS (and EXTRA_COMMANDS) as commands where Satellite has them, else COMMANDS as shortcuts.
+// Resolves with what each registration returned, for the conflict notes.
+function registerCommands() {
+  if (satellite.commands) {
+    return Promise.all([...COMMANDS, ...EXTRA_COMMANDS].map(command => {
+      const { id, title, description, shortcut, agents, arguments: args } = command;
+      const definition = { id, title, description, agents: agents !== false, arguments: args || [] };
+      if (shortcut) definition.shortcut = shortcut;
+      // One at a time, like the keyboard: opening the status menu takes a moment.
+      return satellite.commands.expose(definition, (values = {}) => exclusive(() => command.run(values)))
+        .catch(e => console.error('[orgcs-remote] could not expose', id, e));
+    }));
+  }
+  return Promise.all(COMMANDS.map(command => {
+    const { id, title, shortcut } = command;
+    return satellite.shortcuts.register(shortcut ? { id, title, shortcut } : { id, title }, () => runCommand(command))
+      .catch(e => console.error('[orgcs-remote] could not register', id, e));
+  }));
+}
+
 // This extension needs the new Satellite’s built-in relay (satellite.relay); min_app_version in the
 // manifest keeps it from loading on older builds. If it somehow runs on one without the relay, do
 // nothing but say why, rather than half-working.
@@ -958,11 +1045,7 @@ if (window.top === window && !satellite.relay) {
 if (window.top === window && satellite.relay) {
   // Version 0.3 and earlier also registered the statuses without a shortcut; free those slots.
   await Promise.all(OMNI_STATUSES.filter(s => !s.shortcut).map(({ id }) => satellite.shortcuts.unregister(id).catch(() => {})));
-  const granted = await Promise.all(COMMANDS.map(command => {
-    const { id, title, shortcut } = command;
-    return satellite.shortcuts.register(shortcut ? { id, title, shortcut } : { id, title }, () => runCommand(command))
-      .catch(e => console.error('[orgcs-remote] could not register', id, e));
-  }));
+  const granted = await registerCommands();
   for (const s of granted) {
     if (s && s.requested && !s.shortcut && s.conflict) {
       console.log(`[orgcs-remote] ${s.title}: ${s.requested} is used by “${s.conflict}”. Pick another in Settings > Shortcuts.`);
